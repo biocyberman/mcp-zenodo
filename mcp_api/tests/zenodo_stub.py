@@ -11,6 +11,13 @@ TOOL_NAMES = {
     "extract_keywords", "get_related_records", "summarize_record",
 }
 
+# Offered only when ZENODO_ENABLE_DEPOSIT is on
+DEPOSIT_TOOL_NAMES = {
+    "create_deposition", "update_deposition_metadata", "upload_deposition_file",
+    "get_deposition", "publish_deposition", "discard_deposition", "create_new_version",
+    "delete_deposition_file",
+}
+
 BODY = b"a,b\n1,2\n"
 CHECKSUM = "md5:" + hashlib.md5(BODY).hexdigest()
 

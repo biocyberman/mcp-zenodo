@@ -7,7 +7,7 @@
 - mcp-zenodo is a Zenodo MCP server that connects large language models to Zenodo, the CERN-hosted open-access research repository, through the Model Context Protocol (MCP).
 - It lets an LLM search Zenodo records, read metadata, retrieve BibTeX/APA citations, detect data types, and list or download files as callable tools.
 - It is built for developers and researchers who want AI assistants (Claude Desktop, Cursor IDE) and LLM frameworks (LangChain, LangGraph, OpenAI-compatible clients) to work with open research data.
-- Use it when you want an AI assistant to ground answers in real Zenodo records with DOIs; do not use it to deposit or publish to Zenodo, since it is read/retrieval oriented.
+- Use it when you want an AI assistant to ground answers in real Zenodo records with DOIs; it is read-only unless the operator sets ZENODO_ENABLE_DEPOSIT=true, which adds draft and upload tools; publishing also needs the operator's approval of the exact draft.
 - Compared with calling the Zenodo REST API directly, mcp-zenodo packages that access as MCP tools so any MCP-compatible client can use Zenodo without custom integration code.
 
 ## Details

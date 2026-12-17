@@ -1,6 +1,8 @@
 """Zenodo API client used by the MCP server tools."""
 
+import asyncio
 import hashlib
+import json
 import os
 import tempfile
 import time
@@ -14,9 +16,12 @@ from yarl import URL
 from models.response import DownloadResponse
 
 from .config import config
+from .uploads import OpenUpload
 
 # Record files can be many gigabytes, so limit stalls rather than total duration
 DOWNLOAD_TIMEOUT = aiohttp.ClientTimeout(total=None, sock_connect=30, sock_read=60)
+# Zenodo may take a while to answer once a large upload has been sent
+UPLOAD_TIMEOUT = aiohttp.ClientTimeout(total=None, sock_connect=30, sock_read=900)
 
 # Largest search page Zenodo serves to requests without a token
 ANONYMOUS_PAGE_SIZE = 25
@@ -56,6 +61,21 @@ def _validate_record_id(record_id: str) -> str:
     if not (value.isascii() and value.isdigit()):
         raise ValueError(f"Invalid Zenodo record ID: {record_id!r}")
     return value
+
+
+ALLOWED_METADATA_KEYS = {
+    "title", "upload_type", "publication_type", "image_type", "description", "creators",
+    "contributors", "keywords", "license", "version", "access_right", "related_identifiers",
+    "grants", "notes", "publication_date", "language", "prereserve_doi", "subjects",
+    "embargo_date", "access_conditions",
+}
+
+
+def _validate_file_id(value: Any) -> str:
+    text = str(value or "")
+    if not text or not all(c.isalnum() or c == "-" for c in text):
+        raise ValueError(f"Invalid Zenodo file ID: {value!r}")
+    return text
 
 
 def _find_file(record: Dict[str, Any], file_name: str) -> Dict[str, Any]:
@@ -130,7 +150,8 @@ class MCPZenodoClient:
                 error_text = await response.text()
                 raise ValueError(f"Zenodo API error: {response.status} - {error_text}")
             
-            return await response.json()
+            text = await response.text()
+            return json.loads(text) if text.strip() else {}
 
     async def get_metadata(self, record_id: str) -> Dict[str, Any]:
         """Return the raw record payload for ``record_id``."""
@@ -239,3 +260,119 @@ class MCPZenodoClient:
             file_size=size,
             query_time=time.monotonic() - start,
         )
+
+
+    # ------------------------------------------------------------------ deposit
+    # These calls change the operator's Zenodo account. They need a token and
+    # are reached only from the tools in deposit_tool, which exist when
+    # ZENODO_ENABLE_DEPOSIT is on.
+
+    def _require_token(self) -> None:
+        if not self.api_token:
+            raise ValueError("A Zenodo API token with the deposit scope is required")
+
+    def _auth(self) -> Dict[str, str]:
+        return {"Authorization": f"Bearer {self.api_token}"}
+
+    async def create_deposition(self, metadata: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Open an empty draft, optionally with metadata."""
+        self._require_token()
+        body = {"metadata": _check_metadata(metadata)} if metadata else {}
+        return await self._make_request("POST", "deposit/depositions", json=body)
+
+    async def get_deposition(self, deposition_id: str) -> Dict[str, Any]:
+        self._require_token()
+        deposition_id = _validate_record_id(deposition_id)
+        return await self._make_request("GET", f"deposit/depositions/{deposition_id}")
+
+    async def update_deposition(self, deposition_id: str, metadata: Dict[str, Any]) -> Dict[str, Any]:
+        """Replace the metadata of a draft."""
+        self._require_token()
+        deposition_id = _validate_record_id(deposition_id)
+        if (await self.get_deposition(deposition_id)).get("submitted"):
+            raise ValueError("The deposition is already published; open a new version instead")
+        return await self._make_request(
+            "PUT",
+            f"deposit/depositions/{deposition_id}",
+            json={"metadata": _check_metadata(metadata)},
+        )
+
+    async def upload_to_deposition(self, deposition_id: str, upload: OpenUpload) -> Dict[str, Any]:
+        """Stream a local file into the bucket of a draft.
+
+        ``upload`` comes from ``open_upload``, which has checked the file. The bucket
+        address comes from Zenodo's answer, so it is used only when it is on
+        the same host as the API: the token is never sent anywhere else.
+        """
+        self._require_token()
+        deposition = await self.get_deposition(deposition_id)
+        if deposition.get("submitted"):
+            raise ValueError("The deposition is already published; open a new version instead")
+        bucket = (deposition.get("links") or {}).get("bucket", "")
+        if not bucket or URL(bucket).origin() != URL(self.base_url).origin():
+            raise ValueError("Zenodo returned an upload address on another host; refusing to send the token")
+
+        if any(entry.get("filename") == upload.name for entry in deposition.get("files", [])):
+            raise ValueError(f"The draft already has a file named {upload.name!r}; delete it first")
+        expected = await asyncio.to_thread(upload.md5)
+        url = f"{bucket.rstrip('/')}/{quote(upload.name, safe='')}"
+        session = await self._get_session()
+        async with session.put(
+            url,
+            data=upload.stream,
+            headers={**self._auth(), "Content-Type": "application/octet-stream"},
+            timeout=UPLOAD_TIMEOUT,
+            allow_redirects=False,
+        ) as response:
+            if response.status >= 400:
+                raise ValueError(f"Zenodo API error: {response.status} - {await response.text()}")
+            if response.status >= 300:
+                raise ValueError("Zenodo redirected the upload; refusing to follow it with the token")
+            result = await response.json()
+        returned = str(result.get("checksum", "")).removeprefix("md5:")
+        if returned != expected:
+            raise ValueError(
+                f"Zenodo's checksum ({returned or 'none'}) differs from the local file ({expected}); "
+                "the draft may hold a bad file, so check it or discard the draft"
+            )
+        return result
+
+    async def delete_deposition_file(self, deposition_id: str, file_name: str) -> None:
+        """Remove one file from a draft."""
+        deposition = await self.get_deposition(deposition_id)
+        if deposition.get("submitted"):
+            raise ValueError("The deposition is already published; open a new version instead")
+        matches = [f for f in deposition.get("files", []) if f.get("filename") == file_name]
+        if not matches:
+            raise ValueError(f"No file named {file_name!r} in the draft")
+        file_id = _validate_file_id(matches[0].get("id"))
+        await self._make_request(
+            "DELETE", f"deposit/depositions/{_validate_record_id(deposition_id)}/files/{file_id}"
+        )
+
+    async def publish_deposition(self, deposition_id: str) -> Dict[str, Any]:
+        """Publish a draft. A published record and its DOI cannot be removed."""
+        self._require_token()
+        deposition_id = _validate_record_id(deposition_id)
+        return await self._make_request("POST", f"deposit/depositions/{deposition_id}/actions/publish")
+
+    async def delete_deposition(self, deposition_id: str) -> Dict[str, Any]:
+        """Delete a draft (Zenodo refuses for published records)."""
+        self._require_token()
+        deposition_id = _validate_record_id(deposition_id)
+        return await self._make_request("DELETE", f"deposit/depositions/{deposition_id}")
+
+    async def new_version(self, deposition_id: str) -> Dict[str, Any]:
+        """Open a draft of the next version of a published record."""
+        self._require_token()
+        deposition_id = _validate_record_id(deposition_id)
+        return await self._make_request("POST", f"deposit/depositions/{deposition_id}/actions/newversion")
+
+
+def _check_metadata(metadata: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    if not isinstance(metadata, dict) or not metadata:
+        raise ValueError("metadata must be a non-empty object")
+    unknown = sorted(set(metadata) - ALLOWED_METADATA_KEYS)
+    if unknown:
+        raise ValueError(f"Unsupported metadata fields: {', '.join(unknown)}")
+    return metadata
