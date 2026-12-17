@@ -1,6 +1,7 @@
 """Zenodo API client used by the MCP server tools."""
 
 import hashlib
+import json
 import os
 import tempfile
 import time
@@ -14,10 +15,12 @@ from yarl import URL
 from models.response import DownloadResponse
 
 from .config import config
-from .uploads import md5_of
+from .uploads import OpenUpload
 
 # Record files can be many gigabytes, so limit stalls rather than total duration
 DOWNLOAD_TIMEOUT = aiohttp.ClientTimeout(total=None, sock_connect=30, sock_read=60)
+# Zenodo may take a while to answer once a large upload has been sent
+UPLOAD_TIMEOUT = aiohttp.ClientTimeout(total=None, sock_connect=30, sock_read=900)
 
 # Largest search page Zenodo serves to requests without a token
 ANONYMOUS_PAGE_SIZE = 25
@@ -63,7 +66,15 @@ ALLOWED_METADATA_KEYS = {
     "title", "upload_type", "publication_type", "image_type", "description", "creators",
     "contributors", "keywords", "license", "version", "access_right", "related_identifiers",
     "grants", "notes", "publication_date", "language", "prereserve_doi", "subjects",
+    "embargo_date", "access_conditions",
 }
+
+
+def _validate_file_id(value: Any) -> str:
+    text = str(value or "")
+    if not text or not all(c.isalnum() or c == "-" for c in text):
+        raise ValueError(f"Invalid Zenodo file ID: {value!r}")
+    return text
 
 
 def _find_file(record: Dict[str, Any], file_name: str) -> Dict[str, Any]:
@@ -138,9 +149,8 @@ class MCPZenodoClient:
                 error_text = await response.text()
                 raise ValueError(f"Zenodo API error: {response.status} - {error_text}")
             
-            if response.status == 204:
-                return {}
-            return await response.json()
+            text = await response.text()
+            return json.loads(text) if text.strip() else {}
 
     async def get_metadata(self, record_id: str) -> Dict[str, Any]:
         """Return the raw record payload for ``record_id``."""
@@ -284,10 +294,10 @@ class MCPZenodoClient:
             json={"metadata": _check_metadata(metadata)},
         )
 
-    async def upload_to_deposition(self, deposition_id: str, path: Path) -> Dict[str, Any]:
+    async def upload_to_deposition(self, deposition_id: str, upload: OpenUpload) -> Dict[str, Any]:
         """Stream a local file into the bucket of a draft.
 
-        ``path`` must already have passed ``resolve_upload_path``. The bucket
+        ``upload`` comes from ``open_upload``, which has checked the file. The bucket
         address comes from Zenodo's answer, so it is used only when it is on
         the same host as the API: the token is never sent anywhere else.
         """
@@ -299,20 +309,43 @@ class MCPZenodoClient:
         if not bucket or URL(bucket).origin() != URL(self.base_url).origin():
             raise ValueError("Zenodo returned an upload address on another host; refusing to send the token")
 
-        expected = md5_of(path)
-        url = f"{bucket.rstrip('/')}/{quote(path.name, safe='')}"
+        if any(entry.get("filename") == upload.name for entry in deposition.get("files", [])):
+            raise ValueError(f"The draft already has a file named {upload.name!r}; delete it first")
+        expected = upload.md5()
+        url = f"{bucket.rstrip('/')}/{quote(upload.name, safe='')}"
         session = await self._get_session()
-        with path.open("rb") as stream:
-            async with session.put(
-                url, data=stream, headers=self._auth(), timeout=DOWNLOAD_TIMEOUT
-            ) as response:
-                if response.status >= 400:
-                    raise ValueError(f"Zenodo API error: {response.status} - {await response.text()}")
-                result = await response.json()
+        async with session.put(
+            url,
+            data=upload.stream,
+            headers={**self._auth(), "Content-Type": "application/octet-stream"},
+            timeout=UPLOAD_TIMEOUT,
+            allow_redirects=False,
+        ) as response:
+            if response.status >= 400:
+                raise ValueError(f"Zenodo API error: {response.status} - {await response.text()}")
+            if response.status >= 300:
+                raise ValueError("Zenodo redirected the upload; refusing to follow it with the token")
+            result = await response.json()
         returned = str(result.get("checksum", "")).removeprefix("md5:")
-        if returned and returned != expected:
-            raise ValueError(f"Zenodo stored a different file: checksum {returned}, expected {expected}")
+        if returned != expected:
+            raise ValueError(
+                f"Zenodo's checksum ({returned or 'none'}) differs from the local file ({expected}); "
+                "the draft may hold a bad file, so check it or discard the draft"
+            )
         return result
+
+    async def delete_deposition_file(self, deposition_id: str, file_name: str) -> None:
+        """Remove one file from a draft."""
+        deposition = await self.get_deposition(deposition_id)
+        if deposition.get("submitted"):
+            raise ValueError("The deposition is already published; open a new version instead")
+        matches = [f for f in deposition.get("files", []) if f.get("filename") == file_name]
+        if not matches:
+            raise ValueError(f"No file named {file_name!r} in the draft")
+        file_id = _validate_file_id(matches[0].get("id"))
+        await self._make_request(
+            "DELETE", f"deposit/depositions/{_validate_record_id(deposition_id)}/files/{file_id}"
+        )
 
     async def publish_deposition(self, deposition_id: str) -> Dict[str, Any]:
         """Publish a draft. A published record and its DOI cannot be removed."""

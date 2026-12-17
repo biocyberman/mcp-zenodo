@@ -3,7 +3,7 @@
 [![tests](https://github.com/MSKazemi/mcp-zenodo/actions/workflows/tests.yml/badge.svg)](https://github.com/MSKazemi/mcp-zenodo/actions/workflows/tests.yml)
 [![good first issues](https://img.shields.io/github/issues/MSKazemi/mcp-zenodo/good%20first%20issue)](https://github.com/MSKazemi/mcp-zenodo/labels/good%20first%20issue)
 
-**mcp-zenodo is a Zenodo MCP server: it connects large language models to [Zenodo](https://zenodo.org/), the CERN-hosted open-access research repository, through the [Model Context Protocol (MCP)](https://modelcontextprotocol.io/).** It lets an LLM search Zenodo records, read metadata, retrieve citations, and list or download files as callable tools. It is built for developers and researchers who want AI assistants to work with open research datasets, software, and publications. Use it when you want tools like Claude Desktop, Cursor IDE, or a LangChain/LangGraph agent to ground answers in real Zenodo records with DOIs. By default it is read-only. An optional deposit mode (off unless you turn it on, see [Depositing to Zenodo](#depositing-to-zenodo-optional)) lets an assistant prepare drafts and upload files from one folder you choose; publishing needs a second switch. Compared with calling the Zenodo REST API directly, mcp-zenodo packages that access as MCP tools so any MCP-compatible client can use Zenodo without writing custom integration code.
+**mcp-zenodo is a Zenodo MCP server: it connects large language models to [Zenodo](https://zenodo.org/), the CERN-hosted open-access research repository, through the [Model Context Protocol (MCP)](https://modelcontextprotocol.io/).** It lets an LLM search Zenodo records, read metadata, retrieve citations, and list or download files as callable tools. It is built for developers and researchers who want AI assistants to work with open research datasets, software, and publications. Use it when you want tools like Claude Desktop, Cursor IDE, or a LangChain/LangGraph agent to ground answers in real Zenodo records with DOIs. By default it is read-only. An optional deposit mode (off unless you turn it on, see [Depositing to Zenodo](#depositing-to-zenodo-optional)) lets an assistant prepare drafts and upload files from one folder you choose; publishing needs the operator's approval of the exact draft. Compared with calling the Zenodo REST API directly, mcp-zenodo packages that access as MCP tools so any MCP-compatible client can use Zenodo without writing custom integration code.
 
 > One-line value prop: **an MCP server for Zenodo that turns open-access research data into LLM-callable tools.**
 
@@ -77,19 +77,21 @@ This is ideal for developers building LLM applications that interact with Zenodo
 
 ## Depositing to Zenodo (optional)
 
-Off by default. Set `ZENODO_ENABLE_DEPOSIT=true` and a `ZENODO_API_TOKEN` with the deposit scopes, and seven more tools appear:
-`create_deposition`, `update_deposition_metadata`, `upload_deposition_file`, `get_deposition`, `publish_deposition`,
-`discard_deposition` and `create_new_version`.
+Off by default. Set `ZENODO_ENABLE_DEPOSIT=true` and a `ZENODO_API_TOKEN` with the deposit scopes, and eight more tools appear:
+`create_deposition`, `update_deposition_metadata`, `upload_deposition_file`, `delete_deposition_file`, `get_deposition`,
+`publish_deposition`, `discard_deposition` and `create_new_version`.
 
 A model calls these tools, and anything published on Zenodo stays public, so the limits sit in the server, not in the prompt:
 
 | Setting | Effect |
 |---|---|
-| `ZENODO_UPLOAD_DIR` | The only folder files can be uploaded from. Unset means uploads are refused. Use a dedicated staging folder. Hidden files and folders, symbolic links, empty files and files over `ZENODO_MAX_UPLOAD_MB` (default 2048) are refused. |
-| `ZENODO_ALLOW_PUBLISH` | `publish_deposition` works only when this is `true`. The caller must also repeat the draft's exact title, and the draft must hold a file. Publishing cannot be undone. |
+| `ZENODO_UPLOAD_DIR` | The only folder files can be uploaded from. Unset means uploads are refused. Use a dedicated staging folder that the model cannot write to. Hidden files and folders, symbolic links, hard-linked files, special files, empty files and files over `ZENODO_MAX_UPLOAD_MB` (default 2048) are refused. The file is opened once, without following links, and that same handle is hashed and uploaded. |
+| `ZENODO_PUBLISH_APPROVED` | Comma-separated fingerprints of drafts the operator approved. `get_deposition` shows a draft's fingerprint (a hash of its metadata and file checksums). Check the draft on Zenodo, put the fingerprint here and restart the server. Any later change to the draft voids the approval, and a model cannot set the variable of a running server. Publishing cannot be undone. |
+| `ZENODO_STATE_DIR` | Where the server keeps the list of drafts it created (default `~/.zenodo_cache`). Update, upload, delete-file, publish and discard work only on those drafts, never on work you started by hand in the web page. |
 | `ZENODO_SANDBOX` | `true` sends everything to sandbox.zenodo.org. Try the workflow there first. |
 
-The token is sent only to the Zenodo API host; an upload address on any other host is refused. After each upload the server compares Zenodo's checksum with the local file.
+The token is sent only to the Zenodo API host: an upload address on another host is refused and redirects are not followed. After each upload the server compares Zenodo's checksum with the local file and reports a mismatch.
+The HTTP service (`/mcp/tools/call`) exposes the same tools with the same limits, behind `MCP_API_KEY`.
 Keep the token out of config files: read it from a secret manager when the server starts.
 
 ---
@@ -215,7 +217,7 @@ You can then follow up with `get_citation` to obtain a BibTeX or APA citation, o
 
 ## Limitations / when NOT to use
 
-- **Deposit is opt-in** — the server is read-only unless you set `ZENODO_ENABLE_DEPOSIT=true`; publishing is a separate switch (see below).
+- **Deposit is opt-in** — the server is read-only unless you set `ZENODO_ENABLE_DEPOSIT=true`; publishing needs a per-draft approval (see below).
 - **Depends on the Zenodo API** — availability, rate limits, and returned fields are governed by Zenodo; some operations may require a Zenodo API token.
 - **Retrieval quality depends on Zenodo metadata** — data-type detection, keyword extraction, and summaries are derived from record metadata and are best-effort.
 - **Two separate implementations** — the MCP SDK Core server and the FastAPI service are configured differently; pick the one matching your client rather than expecting a single unified deployment.

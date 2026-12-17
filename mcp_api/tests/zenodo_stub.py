@@ -15,6 +15,7 @@ TOOL_NAMES = {
 DEPOSIT_TOOL_NAMES = {
     "create_deposition", "update_deposition_metadata", "upload_deposition_file",
     "get_deposition", "publish_deposition", "discard_deposition", "create_new_version",
+    "delete_deposition_file",
 }
 
 BODY = b"a,b\n1,2\n"

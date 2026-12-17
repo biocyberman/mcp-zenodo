@@ -1,22 +1,47 @@
 """Tools that create and change Zenodo drafts.
 
-They are registered only when ``ZENODO_ENABLE_DEPOSIT=true``. Three limits keep
-a model from doing damage with them:
+They are registered only when ``ZENODO_ENABLE_DEPOSIT=true``. The limits sit in
+the server, because a model calls these tools and a prompt hidden in something
+it read could steer it:
 
 * files come only from the folder in ``ZENODO_UPLOAD_DIR`` (see ``uploads``);
-* publishing needs ``ZENODO_ALLOW_PUBLISH=true``, which only the operator sets,
-  and the caller must repeat the draft's exact title;
-* drafts are discarded, never published, by default.
+* the tools that change or delete a draft work only on drafts this server
+  created (see ``ledger``), never on work started by hand in the web page;
+* publishing needs the operator's approval of that exact draft. ``get_deposition``
+  returns a fingerprint of the metadata and files; the operator checks the draft
+  on Zenodo and puts the fingerprint in ``ZENODO_PUBLISH_APPROVED`` (then
+  restarts the server). Any later change to the draft changes the fingerprint,
+  and a model cannot set an environment variable of the running server.
 """
 
+import hashlib
+import json
+import os
+from pathlib import Path
 from typing import Any, Dict, Optional
 
+from .. import ledger
 from ..config import config
-from ..uploads import resolve_upload_path
+from ..uploads import open_upload
 from ..zenodo_client import MCPZenodoClient
 from .registry import tool
 
 _client = None
+
+
+def _ledger_path() -> Path:
+    base = os.environ.get("ZENODO_STATE_DIR") or Path.home() / ".zenodo_cache"
+    return Path(base).expanduser() / "deposit_drafts.json"
+
+
+def fingerprint(deposition: Dict[str, Any]) -> str:
+    """A short hash of what would become public: metadata and file checksums."""
+    files = sorted(
+        (f.get("filename") or "", str(f.get("checksum") or "").removeprefix("md5:"))
+        for f in deposition.get("files", [])
+    )
+    body = json.dumps({"metadata": deposition.get("metadata") or {}, "files": files}, sort_keys=True)
+    return hashlib.sha256(body.encode()).hexdigest()[:16]
 
 
 def _get_client() -> MCPZenodoClient:
@@ -42,6 +67,7 @@ def _summary(deposition: Dict[str, Any]) -> Dict[str, Any]:
             for f in deposition.get("files", [])
         ],
         "html_url": (deposition.get("links") or {}).get("html"),
+        "fingerprint": fingerprint(deposition),
     }
 
 
@@ -60,7 +86,9 @@ def _summary(deposition: Dict[str, Any]) -> Dict[str, Any]:
     },
 )
 async def create_deposition(metadata: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    return _summary(await _get_client().create_deposition(metadata))
+    created = await _get_client().create_deposition(metadata)
+    ledger.add(_ledger_path(), created["id"])
+    return _summary(created)
 
 
 @tool(
@@ -79,6 +107,7 @@ async def create_deposition(metadata: Optional[Dict[str, Any]] = None) -> Dict[s
     },
 )
 async def update_deposition_metadata(deposition_id: str, metadata: Dict[str, Any]) -> Dict[str, Any]:
+    ledger.require(_ledger_path(), deposition_id)
     return _summary(await _get_client().update_deposition(deposition_id, metadata))
 
 
@@ -101,11 +130,12 @@ async def update_deposition_metadata(deposition_id: str, metadata: Dict[str, Any
     },
 )
 async def upload_deposition_file(deposition_id: str, file_path: str) -> Dict[str, Any]:
-    path = resolve_upload_path(file_path, config.upload_dir, config.max_upload_mb * 1024 * 1024)
-    result = await _get_client().upload_to_deposition(deposition_id, path)
+    ledger.require(_ledger_path(), deposition_id)
+    with open_upload(file_path, config.upload_dir, config.max_upload_mb * 1024 * 1024) as upload:
+        result = await _get_client().upload_to_deposition(deposition_id, upload)
     return {
         "deposition_id": str(deposition_id),
-        "filename": result.get("key") or path.name,
+        "filename": result.get("key") or upload.name,
         "size": result.get("size"),
         "checksum": result.get("checksum"),
     }
@@ -127,34 +157,32 @@ async def get_deposition(deposition_id: str) -> Dict[str, Any]:
 @tool(
     name="publish_deposition",
     description=(
-        "Publish a draft. THIS CANNOT BE UNDONE: the record, its files and its DOI stay public. "
-        "Works only when the operator has set ZENODO_ALLOW_PUBLISH=true. Show the user the draft "
-        "(get_deposition) and get their approval first."
+        "Publish a draft this server created. THIS CANNOT BE UNDONE: the record, its files and its DOI "
+        "stay public. It works only after the operator has checked the draft on Zenodo and approved its "
+        "fingerprint (ZENODO_PUBLISH_APPROVED). Call get_deposition, show the user the draft and its "
+        "fingerprint, and let them approve; do not try to approve it yourself."
     ),
     parameters={
         "type": "object",
-        "properties": {
-            "deposition_id": {"type": "string", "description": "The ID of the draft to publish"},
-            "confirm_title": {
-                "type": "string",
-                "description": "The exact title of the draft, copied from get_deposition, to confirm which record is published",
-            },
-        },
-        "required": ["deposition_id", "confirm_title"],
+        "properties": {"deposition_id": {"type": "string", "description": "The ID of the draft to publish"}},
+        "required": ["deposition_id"],
     },
 )
-async def publish_deposition(deposition_id: str, confirm_title: str) -> Dict[str, Any]:
-    if not config.allow_publish:
-        raise ValueError("Publishing is off: the operator must set ZENODO_ALLOW_PUBLISH=true")
+async def publish_deposition(deposition_id: str) -> Dict[str, Any]:
+    ledger.require(_ledger_path(), deposition_id)
     client = _get_client()
     draft = await client.get_deposition(deposition_id)
     if draft.get("submitted"):
         raise ValueError("The deposition is already published")
-    title = (draft.get("metadata") or {}).get("title") or ""
-    if not title or confirm_title != title:
-        raise ValueError("confirm_title does not match the title of the draft; nothing was published")
     if not draft.get("files"):
         raise ValueError("The draft has no files; nothing was published")
+    current = fingerprint(draft)
+    if current not in config.publish_approved:
+        raise ValueError(
+            f"Not approved. The draft's fingerprint is {current}. The operator must check the draft on "
+            "Zenodo, set ZENODO_PUBLISH_APPROVED to this fingerprint and restart the server. "
+            "Nothing was published."
+        )
     return _summary(await client.publish_deposition(deposition_id))
 
 
@@ -168,6 +196,7 @@ async def publish_deposition(deposition_id: str, confirm_title: str) -> Dict[str
     },
 )
 async def discard_deposition(deposition_id: str) -> Dict[str, Any]:
+    ledger.require(_ledger_path(), deposition_id)
     await _get_client().delete_deposition(deposition_id)
     return {"deposition_id": str(deposition_id), "deleted": True}
 
@@ -187,4 +216,23 @@ async def create_new_version(deposition_id: str) -> Dict[str, Any]:
     new_id = draft_url.rstrip("/").rsplit("/", 1)[-1]
     if not new_id.isdigit():
         raise ValueError("Zenodo did not return the new draft")
+    ledger.add(_ledger_path(), new_id)
     return _summary(await _get_client().get_deposition(new_id))
+
+
+@tool(
+    name="delete_deposition_file",
+    description="Remove one file from a draft this server created, by file name. Zenodo refuses for published records.",
+    parameters={
+        "type": "object",
+        "properties": {
+            "deposition_id": {"type": "string", "description": "The ID of the draft"},
+            "file_name": {"type": "string", "description": "The name of the file in the draft, as get_deposition shows it"},
+        },
+        "required": ["deposition_id", "file_name"],
+    },
+)
+async def delete_deposition_file(deposition_id: str, file_name: str) -> Dict[str, Any]:
+    ledger.require(_ledger_path(), deposition_id)
+    await _get_client().delete_deposition_file(deposition_id, file_name)
+    return _summary(await _get_client().get_deposition(deposition_id))

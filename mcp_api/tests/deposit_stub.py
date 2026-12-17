@@ -16,6 +16,7 @@ class DepositStub:
         self.origin = ""
         self.bucket_on_other_host = bucket_on_other_host
         self.corrupt_checksum = False
+        self.redirect_to = None
 
     def _deposition(self, dep_id):
         dep = self.depositions[dep_id]
@@ -26,6 +27,10 @@ class DepositStub:
         self.requests.append((request.method, request.path, request.headers.get("Authorization")))
         path = request.path
         if path.startswith("/api/files/"):
+            if request.content_type != "application/octet-stream":  # as the real API
+                return web.json_response({"status": 415, "message": "Invalid 'Content-Type' header"}, status=415)
+            if self.redirect_to:
+                return web.Response(status=307, headers={"Location": self.redirect_to})
             _, _, _, bucket_name, key = path.split("/", 4)
             body = await request.read()
             self.bodies[key] = body
@@ -52,6 +57,9 @@ class DepositStub:
         dep = self.depositions.get(dep_id)
         if dep is None:
             return web.json_response({"message": "not found"}, status=404)
+        if len(parts) == 7 and parts[5] == "files" and request.method == "DELETE":
+            dep["files"] = [f for f in dep["files"] if f["id"] != parts[6]]
+            return web.Response(status=204)
         if len(parts) == 5:
             if request.method == "GET":
                 return web.json_response(self._deposition(dep_id))
@@ -63,7 +71,7 @@ class DepositStub:
                 if dep["submitted"]:
                     return web.json_response({"message": "forbidden"}, status=403)
                 del self.depositions[dep_id]
-                return web.Response(status=204)
+                return web.Response(status=201)  # as the real API: empty body
         action = parts[6]
         if action == "publish":
             dep.update(state="done", submitted=True, doi=f"10.5281/zenodo.{dep_id}", conceptdoi="10.5281/zenodo.99")

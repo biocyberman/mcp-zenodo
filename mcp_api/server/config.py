@@ -21,7 +21,7 @@ class ZenodoConfig(BaseModel):
     cors_origins: List[str] = Field(default_factory=list, description="Browser origins allowed to call the service")
     enable_deposit: bool = Field(False, description="Offer the tools that create and change Zenodo drafts")
     upload_dir: Optional[str] = Field(None, description="The only folder files may be uploaded from")
-    allow_publish: bool = Field(False, description="Let the publish tool run; publishing cannot be undone")
+    publish_approved: List[str] = Field(default_factory=list, description="Fingerprints of drafts the operator approved for publishing")
     max_upload_mb: int = Field(2048, description="Largest file the upload tool accepts, in megabytes")
 
     @property
@@ -53,7 +53,7 @@ def load_config() -> ZenodoConfig:
         cors_origins=[o.strip().rstrip("/") for o in origins.split(",") if o.strip()],
         enable_deposit=_flag("ZENODO_ENABLE_DEPOSIT"),
         upload_dir=os.environ.get("ZENODO_UPLOAD_DIR") or None,
-        allow_publish=_flag("ZENODO_ALLOW_PUBLISH"),
+        publish_approved=[v.strip() for v in os.environ.get("ZENODO_PUBLISH_APPROVED", "").split(",") if v.strip()],
         max_upload_mb=int(os.environ.get("ZENODO_MAX_UPLOAD_MB") or 2048),
     )
 
