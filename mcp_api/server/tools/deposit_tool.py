@@ -14,9 +14,9 @@ it read could steer it:
   and a model cannot set an environment variable of the running server.
 """
 
+import asyncio
 import hashlib
 import json
-import os
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -30,7 +30,7 @@ _client = None
 
 
 def _ledger_path() -> Path:
-    base = os.environ.get("ZENODO_STATE_DIR") or Path.home() / ".zenodo_cache"
+    base = config.state_dir or Path.home() / ".zenodo_cache"
     return Path(base).expanduser() / "deposit_drafts.json"
 
 
@@ -131,7 +131,10 @@ async def update_deposition_metadata(deposition_id: str, metadata: Dict[str, Any
 )
 async def upload_deposition_file(deposition_id: str, file_path: str) -> Dict[str, Any]:
     ledger.require(_ledger_path(), deposition_id)
-    with open_upload(file_path, config.upload_dir, config.max_upload_mb * 1024 * 1024) as upload:
+    upload = await asyncio.to_thread(
+        open_upload, file_path, config.upload_dir, config.max_upload_mb * 1024 * 1024
+    )
+    with upload:
         result = await _get_client().upload_to_deposition(deposition_id, upload)
     return {
         "deposition_id": str(deposition_id),
@@ -215,7 +218,9 @@ async def create_new_version(deposition_id: str) -> Dict[str, Any]:
     draft_url = (result.get("links") or {}).get("latest_draft", "")
     new_id = draft_url.rstrip("/").rsplit("/", 1)[-1]
     if not new_id.isdigit():
-        raise ValueError("Zenodo did not return the new draft")
+        raise ValueError(
+            f"Zenodo did not return the new draft's ID; check the Zenodo account for a new draft of record {deposition_id}"
+        )
     ledger.add(_ledger_path(), new_id)
     return _summary(await _get_client().get_deposition(new_id))
 

@@ -12,6 +12,7 @@ checks is the one that is hashed and uploaded. Nothing is looked up by name
 again, so swapping a path for a link after the check changes nothing.
 """
 
+import errno
 import hashlib
 import os
 import stat
@@ -63,11 +64,11 @@ def open_upload(file_path: str, upload_dir: Optional[str], max_bytes: int) -> Op
     if not isinstance(file_path, str) or not file_path or "\0" in file_path:
         raise ValueError("Invalid file path")
 
-    candidate = Path(os.path.abspath(root / Path(file_path).expanduser()))
+    candidate = Path(os.path.abspath(root / Path(file_path)))
     try:
         parts = candidate.relative_to(root).parts
     except ValueError:
-        raise ValueError("The file is outside the upload folder") from None
+        raise ValueError(f"The file is outside the upload folder ({root})") from None
     if not parts:
         raise ValueError("Give a file, not the upload folder itself")
     for part in parts:
@@ -111,6 +112,7 @@ def _open_at(name: str, directory: int, extra: int) -> int:
     except FileNotFoundError:
         raise ValueError("File not found in the upload folder") from None
     except OSError as error:
-        # O_NOFOLLOW on a link fails with ELOOP (or ENOTDIR for a link to a file
-        # opened as a folder); both mean the path is not an ordinary file
-        raise ValueError(f"Symbolic links and special files are never uploaded: {name!r}") from error
+        # O_NOFOLLOW on a link fails with ELOOP; a link opened as a folder fails with ENOTDIR
+        if error.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise ValueError(f"Symbolic links and special files are never uploaded: {name!r}") from error
+        raise ValueError(f"Cannot open {name!r}: {error.strerror}") from error

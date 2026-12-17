@@ -2,6 +2,7 @@
 Configuration module for MCP Zenodo server.
 """
 
+import logging
 import os
 from pathlib import Path
 from typing import List, Optional
@@ -22,6 +23,7 @@ class ZenodoConfig(BaseModel):
     enable_deposit: bool = Field(False, description="Offer the tools that create and change Zenodo drafts")
     upload_dir: Optional[str] = Field(None, description="The only folder files may be uploaded from")
     publish_approved: List[str] = Field(default_factory=list, description="Fingerprints of drafts the operator approved for publishing")
+    state_dir: Optional[str] = Field(None, description="Where the list of drafts this server created is kept")
     max_upload_mb: int = Field(2048, description="Largest file the upload tool accepts, in megabytes")
 
     @property
@@ -30,6 +32,21 @@ class ZenodoConfig(BaseModel):
         if self.sandbox_mode:
             return "https://sandbox.zenodo.org/api"
         return self.api_url
+
+
+def _megabytes(default: int = 2048) -> int:
+    """ZENODO_MAX_UPLOAD_MB; a bad value falls back to the default instead of stopping the server."""
+    raw = (os.environ.get("ZENODO_MAX_UPLOAD_MB") or "").strip()
+    try:
+        value = int(raw) if raw else default
+    except ValueError:
+        value = 0
+    if value < 1:
+        logging.getLogger(__name__).warning(
+            "ZENODO_MAX_UPLOAD_MB must be a whole number of at least 1; using %s", default
+        )
+        return default
+    return value
 
 
 def _flag(name: str) -> bool:
@@ -54,7 +71,8 @@ def load_config() -> ZenodoConfig:
         enable_deposit=_flag("ZENODO_ENABLE_DEPOSIT"),
         upload_dir=os.environ.get("ZENODO_UPLOAD_DIR") or None,
         publish_approved=[v.strip() for v in os.environ.get("ZENODO_PUBLISH_APPROVED", "").split(",") if v.strip()],
-        max_upload_mb=int(os.environ.get("ZENODO_MAX_UPLOAD_MB") or 2048),
+        max_upload_mb=_megabytes(),
+        state_dir=os.environ.get("ZENODO_STATE_DIR") or None,
     )
 
 

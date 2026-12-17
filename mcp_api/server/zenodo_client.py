@@ -1,5 +1,6 @@
 """Zenodo API client used by the MCP server tools."""
 
+import asyncio
 import hashlib
 import json
 import os
@@ -288,6 +289,8 @@ class MCPZenodoClient:
         """Replace the metadata of a draft."""
         self._require_token()
         deposition_id = _validate_record_id(deposition_id)
+        if (await self.get_deposition(deposition_id)).get("submitted"):
+            raise ValueError("The deposition is already published; open a new version instead")
         return await self._make_request(
             "PUT",
             f"deposit/depositions/{deposition_id}",
@@ -311,7 +314,7 @@ class MCPZenodoClient:
 
         if any(entry.get("filename") == upload.name for entry in deposition.get("files", [])):
             raise ValueError(f"The draft already has a file named {upload.name!r}; delete it first")
-        expected = upload.md5()
+        expected = await asyncio.to_thread(upload.md5)
         url = f"{bucket.rstrip('/')}/{quote(upload.name, safe='')}"
         session = await self._get_session()
         async with session.put(

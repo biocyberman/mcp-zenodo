@@ -11,7 +11,8 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 from deposit_stub import DepositStub
-from server.config import ZenodoConfig
+from server import ledger
+from server.config import ZenodoConfig, load_config
 from server.tools import deposit_tool
 from server.uploads import open_upload
 from server.zenodo_client import MCPZenodoClient
@@ -43,6 +44,10 @@ class UploadPathTests(TestCase):
     def test_accepts_relative_and_absolute_files_inside(self):
         self.assertEqual(self.resolve("data.zip"), "data.zip")
         self.assertEqual(self.resolve(str(self.root / "sub" / "a.csv")), "a.csv")
+
+    def test_unknown_home_folder_form_is_an_error_not_a_crash(self):
+        with self.assertRaises(ValueError):
+            self.resolve("~nosuchuser/x")
 
     def test_refuses_without_an_upload_folder(self):
         with self.assertRaisesRegex(ValueError, "Uploading is off"):
@@ -248,6 +253,36 @@ class DepositToolTests(IsolatedAsyncioTestCase):
         anonymous = MCPZenodoClient(api_token=None, base_url=self.client.base_url)
         with self.assertRaisesRegex(ValueError, "token"):
             await anonymous.create_deposition(META)
+
+
+class ConfigAndLedgerTests(TestCase):
+    def test_bad_upload_limits_fall_back_to_the_default(self):
+        for raw, expected in [("", 2048), ("0", 2048), ("-5", 2048), ("2GB", 2048), ("1.5", 2048), ("10", 10)]:
+            with self.subTest(raw=raw), patch.dict(os.environ, {"ZENODO_MAX_UPLOAD_MB": raw}):
+                self.assertEqual(load_config().max_upload_mb, expected)
+
+    def test_a_damaged_draft_list_is_an_error_not_a_reset(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        path = Path(folder.name) / "drafts.json"
+        ledger.add(path, "1")
+        for damaged in ["{not json", '{"a": 1}']:
+            path.write_text(damaged)
+            with self.subTest(damaged=damaged):
+                with self.assertRaisesRegex(ValueError, "damaged"):
+                    ledger.add(path, "2")
+                with self.assertRaisesRegex(ValueError, "damaged"):
+                    ledger.require(path, "1")
+                self.assertEqual(path.read_text(), damaged)
+
+    def test_ids_accumulate(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        path = Path(folder.name) / "drafts.json"
+        ledger.add(path, "1")
+        ledger.add(path, 2)
+        ledger.require(path, "1")
+        ledger.require(path, "2")
 
 
 class RegistrationTests(IsolatedAsyncioTestCase):

@@ -91,7 +91,7 @@ A model calls these tools, and anything published on Zenodo stays public, so the
 | `ZENODO_SANDBOX` | `true` sends everything to sandbox.zenodo.org. Try the workflow there first. |
 
 The token is sent only to the Zenodo API host: an upload address on another host is refused and redirects are not followed. After each upload the server compares Zenodo's checksum with the local file and reports a mismatch.
-The HTTP service (`/mcp/tools/call`) exposes the same tools with the same limits, behind `MCP_API_KEY`.
+The HTTP service (`/mcp/tools/call`) exposes the same tools with the same limits; set `MCP_API_KEY` before exposing it beyond the local machine. The metadata fields `communities`, `locations`, `dates`, `references` and `journal_*` are not supported; set those in the Zenodo web page.
 Keep the token out of config files: read it from a secret manager when the server starts.
 
 ---
