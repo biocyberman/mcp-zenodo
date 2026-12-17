@@ -19,6 +19,10 @@ class ZenodoConfig(BaseModel):
     port: int = Field(8000, description="Port the HTTP service listens on")
     api_key: Optional[str] = Field(None, description="Key HTTP callers must send as a bearer token")
     cors_origins: List[str] = Field(default_factory=list, description="Browser origins allowed to call the service")
+    enable_deposit: bool = Field(False, description="Offer the tools that create and change Zenodo drafts")
+    upload_dir: Optional[str] = Field(None, description="The only folder files may be uploaded from")
+    allow_publish: bool = Field(False, description="Let the publish tool run; publishing cannot be undone")
+    max_upload_mb: int = Field(2048, description="Largest file the upload tool accepts, in megabytes")
 
     @property
     def base_url(self) -> str:
@@ -26,6 +30,10 @@ class ZenodoConfig(BaseModel):
         if self.sandbox_mode:
             return "https://sandbox.zenodo.org/api"
         return self.api_url
+
+
+def _flag(name: str) -> bool:
+    return os.environ.get(name, "false").strip().lower() == "true"
 
 
 def load_config() -> ZenodoConfig:
@@ -43,6 +51,10 @@ def load_config() -> ZenodoConfig:
         port=int(os.environ.get("PORT") or 8000),
         api_key=os.environ.get("MCP_API_KEY") or None,
         cors_origins=[o.strip().rstrip("/") for o in origins.split(",") if o.strip()],
+        enable_deposit=_flag("ZENODO_ENABLE_DEPOSIT"),
+        upload_dir=os.environ.get("ZENODO_UPLOAD_DIR") or None,
+        allow_publish=_flag("ZENODO_ALLOW_PUBLISH"),
+        max_upload_mb=int(os.environ.get("ZENODO_MAX_UPLOAD_MB") or 2048),
     )
 
 

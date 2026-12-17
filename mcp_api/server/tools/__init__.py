@@ -14,6 +14,12 @@ from .related_records_tool import get_related_records
 from .compare_tool import compare_records
 from .keywords_tool import extract_keywords
 from .embed_tool import generate_embed_link
+from ..config import config
+
+# The tools that create and change Zenodo drafts exist only when the operator
+# turns them on; by default the server stays read-only.
+if config.enable_deposit:
+    from . import deposit_tool  # noqa: F401  (importing registers the tools)
 
 __all__ = [
     "tool",

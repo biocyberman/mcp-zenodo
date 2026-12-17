@@ -13,7 +13,7 @@ from server.tools import (
 )
 from server.tools.registry import dispatch_tool_call, get_tool_registry
 from server.zenodo_client import MCPZenodoClient
-from zenodo_stub import TOOL_NAMES, record, start_stub
+from zenodo_stub import DEPOSIT_TOOL_NAMES, TOOL_NAMES, record, start_stub
 
 
 class ToolTests(IsolatedAsyncioTestCase):
@@ -35,7 +35,7 @@ class ToolTests(IsolatedAsyncioTestCase):
             self.addCleanup(patcher.stop)
 
     def test_every_documented_tool_is_registered(self):
-        self.assertEqual(set(get_tool_registry()), TOOL_NAMES)
+        self.assertEqual(set(get_tool_registry()) - DEPOSIT_TOOL_NAMES, TOOL_NAMES)
 
     async def test_compare_records_accepts_tool_arguments(self):
         result = await dispatch_tool_call(

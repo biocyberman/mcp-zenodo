@@ -14,6 +14,7 @@ from yarl import URL
 from models.response import DownloadResponse
 
 from .config import config
+from .uploads import md5_of
 
 # Record files can be many gigabytes, so limit stalls rather than total duration
 DOWNLOAD_TIMEOUT = aiohttp.ClientTimeout(total=None, sock_connect=30, sock_read=60)
@@ -56,6 +57,13 @@ def _validate_record_id(record_id: str) -> str:
     if not (value.isascii() and value.isdigit()):
         raise ValueError(f"Invalid Zenodo record ID: {record_id!r}")
     return value
+
+
+ALLOWED_METADATA_KEYS = {
+    "title", "upload_type", "publication_type", "image_type", "description", "creators",
+    "contributors", "keywords", "license", "version", "access_right", "related_identifiers",
+    "grants", "notes", "publication_date", "language", "prereserve_doi", "subjects",
+}
 
 
 def _find_file(record: Dict[str, Any], file_name: str) -> Dict[str, Any]:
@@ -130,6 +138,8 @@ class MCPZenodoClient:
                 error_text = await response.text()
                 raise ValueError(f"Zenodo API error: {response.status} - {error_text}")
             
+            if response.status == 204:
+                return {}
             return await response.json()
 
     async def get_metadata(self, record_id: str) -> Dict[str, Any]:
@@ -239,3 +249,94 @@ class MCPZenodoClient:
             file_size=size,
             query_time=time.monotonic() - start,
         )
+
+
+    # ------------------------------------------------------------------ deposit
+    # These calls change the operator's Zenodo account. They need a token and
+    # are reached only from the tools in deposit_tool, which exist when
+    # ZENODO_ENABLE_DEPOSIT is on.
+
+    def _require_token(self) -> None:
+        if not self.api_token:
+            raise ValueError("A Zenodo API token with the deposit scope is required")
+
+    def _auth(self) -> Dict[str, str]:
+        return {"Authorization": f"Bearer {self.api_token}"}
+
+    async def create_deposition(self, metadata: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Open an empty draft, optionally with metadata."""
+        self._require_token()
+        body = {"metadata": _check_metadata(metadata)} if metadata else {}
+        return await self._make_request("POST", "deposit/depositions", json=body)
+
+    async def get_deposition(self, deposition_id: str) -> Dict[str, Any]:
+        self._require_token()
+        deposition_id = _validate_record_id(deposition_id)
+        return await self._make_request("GET", f"deposit/depositions/{deposition_id}")
+
+    async def update_deposition(self, deposition_id: str, metadata: Dict[str, Any]) -> Dict[str, Any]:
+        """Replace the metadata of a draft."""
+        self._require_token()
+        deposition_id = _validate_record_id(deposition_id)
+        return await self._make_request(
+            "PUT",
+            f"deposit/depositions/{deposition_id}",
+            json={"metadata": _check_metadata(metadata)},
+        )
+
+    async def upload_to_deposition(self, deposition_id: str, path: Path) -> Dict[str, Any]:
+        """Stream a local file into the bucket of a draft.
+
+        ``path`` must already have passed ``resolve_upload_path``. The bucket
+        address comes from Zenodo's answer, so it is used only when it is on
+        the same host as the API: the token is never sent anywhere else.
+        """
+        self._require_token()
+        deposition = await self.get_deposition(deposition_id)
+        if deposition.get("submitted"):
+            raise ValueError("The deposition is already published; open a new version instead")
+        bucket = (deposition.get("links") or {}).get("bucket", "")
+        if not bucket or URL(bucket).origin() != URL(self.base_url).origin():
+            raise ValueError("Zenodo returned an upload address on another host; refusing to send the token")
+
+        expected = md5_of(path)
+        url = f"{bucket.rstrip('/')}/{quote(path.name, safe='')}"
+        session = await self._get_session()
+        with path.open("rb") as stream:
+            async with session.put(
+                url, data=stream, headers=self._auth(), timeout=DOWNLOAD_TIMEOUT
+            ) as response:
+                if response.status >= 400:
+                    raise ValueError(f"Zenodo API error: {response.status} - {await response.text()}")
+                result = await response.json()
+        returned = str(result.get("checksum", "")).removeprefix("md5:")
+        if returned and returned != expected:
+            raise ValueError(f"Zenodo stored a different file: checksum {returned}, expected {expected}")
+        return result
+
+    async def publish_deposition(self, deposition_id: str) -> Dict[str, Any]:
+        """Publish a draft. A published record and its DOI cannot be removed."""
+        self._require_token()
+        deposition_id = _validate_record_id(deposition_id)
+        return await self._make_request("POST", f"deposit/depositions/{deposition_id}/actions/publish")
+
+    async def delete_deposition(self, deposition_id: str) -> Dict[str, Any]:
+        """Delete a draft (Zenodo refuses for published records)."""
+        self._require_token()
+        deposition_id = _validate_record_id(deposition_id)
+        return await self._make_request("DELETE", f"deposit/depositions/{deposition_id}")
+
+    async def new_version(self, deposition_id: str) -> Dict[str, Any]:
+        """Open a draft of the next version of a published record."""
+        self._require_token()
+        deposition_id = _validate_record_id(deposition_id)
+        return await self._make_request("POST", f"deposit/depositions/{deposition_id}/actions/newversion")
+
+
+def _check_metadata(metadata: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    if not isinstance(metadata, dict) or not metadata:
+        raise ValueError("metadata must be a non-empty object")
+    unknown = sorted(set(metadata) - ALLOWED_METADATA_KEYS)
+    if unknown:
+        raise ValueError(f"Unsupported metadata fields: {', '.join(unknown)}")
+    return metadata
