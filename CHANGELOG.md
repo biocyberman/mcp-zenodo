@@ -13,6 +13,7 @@
 - `/mcp/process` rejects unsupported filters.
 
 ### Added
+- Optional deposit mode (`ZENODO_ENABLE_DEPOSIT`): create and edit drafts, upload files from one folder, discard drafts, open new versions, and publish behind a separate switch (`ZENODO_ALLOW_PUBLISH`).
 - Real file downloads with size and checksum verification. Thanks @cheeseonamonkey (#7).
 - The `/docs` page can send the API key. Thanks @harshacreate (#26).
 - `extract_keywords` and `generate_embed_link`.
